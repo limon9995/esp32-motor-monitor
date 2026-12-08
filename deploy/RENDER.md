@@ -47,8 +47,15 @@ In the service → **Environment**:
 
 | Key | Value |
 |-----|-------|
-| `DATABASE_URL` | the Neon connection string from step 1 |
+| `DATABASE_URL` | the Neon **pooled** connection string (`...-pooler...`) |
 | `ENABLE_DISCOVERY` | `0` (already in `render.yaml`; UDP discovery is LAN-only) |
+
+The Neon project is already linked locally via `neon link`, which writes
+`DATABASE_URL`/`DATABASE_URL_UNPOOLED` into the repo-root **`.env.local`**. That
+file is git-ignored, so Render cannot see it — copy the pooled value from
+`neon env pull` output or the Neon console into the Render dashboard above.
+Locally the backend reads `.env.local` automatically (`backend/app/config.py`).
+
 
 `PYTHON_VERSION=3.12.7` is also set by the blueprint. Save → Render redeploys.
 

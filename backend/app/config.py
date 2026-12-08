@@ -9,6 +9,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent  # backend/
+
+# Loading order matters. `neon link` / `neon checkout` write the repo-root
+# .env.local (DATABASE_URL, ...); backend/.env holds local overrides. python-
+# dotenv never overwrites a variable that is already set, so .env.local wins for
+# the keys it defines and everything else comes from backend/.env.
+load_dotenv(BASE_DIR.parent / ".env.local")
 load_dotenv(BASE_DIR / ".env")
 
 # --- Storage -----------------------------------------------------------------

@@ -22,3 +22,5 @@ backups/
 
 # OS / editors
 .DS_Store
+.neon
+.env.local
