@@ -3,6 +3,10 @@
 Live electrical monitoring for a motor, running entirely on your own Ubuntu PC.
 No ThingSpeak, no internet, no third-party service.
 
+> **Running 24/7 with the PC off?** See [`deploy/RENDER.md`](deploy/RENDER.md):
+> the same backend deploys to Render's free tier in ~15 minutes, with PostgreSQL
+> for history and the firmware switched to HTTPS (`USE_CLOUD 1`).
+
 ```
 ESP32 (GPIO35 voltage, GPIO34 current)
    │  HTTP POST  every 5 s  (JSON, LAN only)
