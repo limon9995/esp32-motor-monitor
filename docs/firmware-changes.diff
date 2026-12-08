@@ -1,0 +1,940 @@
+--- backups/20261206_140624/firmware/main.cpp	2026-12-06 14:06:24.320596611 +0600
++++ firmware/src/main.cpp	2026-12-06 14:26:01.161002315 +0600
+@@ -1,284 +1,387 @@
+ /**
+- * ESP32 Motor Monitor Firmware - Wi-Fi from secrets.h
+- * PlatformIO: esp32dev board
+- * 
+- * HARDWARE:
+- * - ESP32 development board (ESP32-D0WD-V3)
+- * - Voltage sensor on GPIO35 (ADC1_CH7)
+- * - Current sensor on GPIO34 (ADC1_CH6)
+- * - USB CH340 serial connection
+- * 
+- * THINGSPEAK:
+- * - Channel ID: 3610567
+- * - Fields: Voltage(V), Current(A), Power(W), Energy(Wh)
+- * 
+- * WIFI:
+- * - Wi-Fi credentials from secrets.h
++ * ESP32 Motor Monitor — LOCAL Wi-Fi edition
++ * =========================================================================
++ * Replaces the ThingSpeak upload with an HTTP POST to the Ubuntu PC running
++ * the FastAPI backend. No internet / cloud service is used for monitoring.
++ *
++ *   ESP32 --Wi-Fi--> http://SERVER_HOST:SERVER_PORT/api/measurements
++ *                        |
++ *                        +--> SQLite + WebSocket --> browser dashboard
++ *
++ * HARDWARE (unchanged):
++ *   - ESP32-D0WD-V3 dev board, CH340 USB-serial
++ *   - Voltage sensor signal -> GPIO35 (ADC1_CH7)   [from secrets.h]
++ *   - Current sensor signal -> GPIO34 (ADC1_CH6)   [from secrets.h]
++ *
++ * IMPORTANT / SAFETY:
++ *   - The voltage divider ratio and the ACS712 sensitivity below are the
++ *     values that were already in the project. They are NOT verified against
++ *     a multimeter, so every reading is reported with
++ *     calibration_status = "uncalibrated" and the dashboard shows it.
++ *   - USE_TEST_DATA = false. Real ADC values are transmitted; nothing is
++ *     fabricated. When test mode is on, the payload is explicitly tagged
++ *     source = "test" so the dashboard can never present it as real data.
++ *   - ThingSpeak credentials remain in secrets.h untouched; they are simply
++ *     no longer used by this firmware. Nothing was deleted.
++ *
++ * Build:  pio run            (compile only)
++ * Flash:  pio run -t upload  (only after the backend is verified)
+  */
+ 
+ //=============================================================================
+ // INCLUDES
+ //=============================================================================
+ #include <WiFi.h>
+-#include <WiFiClientSecure.h>
+ #include <HTTPClient.h>
++#include <Preferences.h>
++#include <esp_system.h>
+ #include <time.h>
+ 
++#include "secrets.h"        // Wi-Fi credentials + pin definitions (unchanged)
++#include "local_config.h"   // server address, device id, intervals
++
+ //=============================================================================
+-// SECRETS CONFIGURATION
++// PINS (GPIO35 voltage, GPIO34 current) — fallback if not in secrets.h
+ //=============================================================================
+-#include "secrets.h"
++#ifndef VOLTAGE_PIN
++#define VOLTAGE_PIN 35
++#endif
++#ifndef CURRENT_PIN
++#define CURRENT_PIN 34
++#endif
++
++// Compile-time guard: the wiring is GPIO35 = voltage, GPIO34 = current. If
++// secrets.h is ever edited to different pins, the build stops here instead of
++// silently reading the wrong ADC channel.
++static_assert(VOLTAGE_PIN == 35, "VOLTAGE_PIN must be GPIO35 (ADC1_CH7)");
++static_assert(CURRENT_PIN == 34, "CURRENT_PIN must be GPIO34 (ADC1_CH6)");
++
++//=============================================================================
++// DATA PROVENANCE
++//=============================================================================
++// Set to true ONLY for bench testing without sensors. The payload is then
++// tagged source="test" and the dashboard refuses to show it as real data.
++#ifndef USE_TEST_DATA
++#define USE_TEST_DATA false
++#endif
++
++const float TEST_VOLTAGE = 12.00;  // V  (test mode only)
++const float TEST_CURRENT = 0.50;   // A  (test mode only)
++
++// Flip to true only AFTER a multimeter comparison has verified both sensors.
++#ifndef SENSOR_CALIBRATED
++#define SENSOR_CALIBRATED false
++#endif
++
++static const char *DATA_SOURCE = USE_TEST_DATA ? "test" : "real";
++static const char *CALIBRATION_STATUS = SENSOR_CALIBRATED ? "calibrated" : "uncalibrated";
++
++// Build-time guards: test mode can never be flashed silently, and the two
++// contradictory flags cannot be combined.
++#if USE_TEST_DATA
++#pragma message("WARNING: USE_TEST_DATA is enabled — every payload is tagged source=\"test\" (NOT real measurements).")
++#if SENSOR_CALIBRATED
++#error "USE_TEST_DATA and SENSOR_CALIBRATED cannot both be enabled."
++#endif
++#endif
++#if SENSOR_CALIBRATED
++#pragma message("NOTE: SENSOR_CALIBRATED is enabled — payloads are reported as verified/calibrated. Only set this after a multimeter comparison.")
++#endif
+ 
+-// DigiCert Global Root G2 - self-signed root CA for api.thingspeak.com
+-// (leaf *.thingspeak.com -> DigiCert Global G2 TLS RSA SHA256 2020 CA1 -> this root)
+-// Source (official DigiCert): https://cacerts.digicert.com/DigiCertGlobalRootG2.crt.pem
+-// SHA-256 fingerprint: CB:3C:CB:B7:60:31:E5:E0:13:8F:8D:D3:9A:23:F9:DE:47:FF:C3:5E:43:C1:14:4C:EA:27:D4:6A:5A:B1:CB:5F
+-static const char DIGICERT_GLOBAL_ROOT_G2_PEM[] =
+-  "-----BEGIN CERTIFICATE-----\n"
+-  "MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\n"
+-  "MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n"
+-  "d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\n"
+-  "MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\n"
+-  "MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\n"
+-  "b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n"
+-  "9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n"
+-  "2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n"
+-  "1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\n"
+-  "q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\n"
+-  "tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\n"
+-  "vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\n"
+-  "BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n"
+-  "5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n"
+-  "1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\n"
+-  "NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\n"
+-  "Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n"
+-  "8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\n"
+-  "pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\n"
+-  "MrY=\n"
+-  "-----END CERTIFICATE-----\n";
+-
+-// Sensor pins
+-#define VOLTAGE_PIN 35   // GPIO35 - Voltage sensor signal
+-#define CURRENT_PIN 34   // GPIO34 - Current sensor signal
+-
+-// Timing constants
+-#define WIFI_RECONNECT_INTERVAL 5000      // 5 seconds between Wi-Fi reconnection attempts
+-#define THINGSPEAK_UPLOAD_INTERVAL 20000  // 20 seconds between uploads (free tier needs >15 s)
+-#define SENSOR_READ_INTERVAL 1000         // 1 second between sensor reads
+-
+-// Test data flag
+-const bool USE_TEST_DATA = false;  // Set to false when using real sensors
+-
+-// Test values (replace with real sensor readings when available)
+-const float TEST_VOLTAGE = 12.00;   // Test: 12.00 V
+-const float TEST_CURRENT = 0.50;    // Test: 0.50 A
+-const float TEST_POWER = 6.00;      // Test: 6.00 W (V * I = 12 * 0.5 = 6.00)
+-
+-// ---------------------------------------------------------------------------
+-// SENSOR CALIBRATION
+-// ---------------------------------------------------------------------------
+-// Voltage sensor: blue 0-25V module uses a 5:1 resistor divider
+-// (R1=30k, R2=7.5k -> Vout = Vin * 0.2), so multiply ADC volts by 5.
++//=============================================================================
++// SENSOR CALIBRATION (copied unchanged from the original firmware)
++//=============================================================================
++// Blue 0-25 V module: nominal 5:1 divider -> multiply ADC volts by 5.
++// NOT verified with a multimeter yet.
+ const float VOLTAGE_DIVIDER_RATIO = 5.0;
+ 
+-// ACS712 Hall current sensor sensitivity (mV per amp).
+-// Set to match YOUR module:
+-//   5A  variant -> 185.0
+-//   20A variant -> 100.0
+-//   30A variant -> 66.0
++// ACS712 sensitivity in mV per amp: 5A -> 185.0, 20A -> 100.0, 30A -> 66.0.
++// The exact module variant is still unverified.
+ const float ACS712_MV_PER_AMP = 185.0;
+ 
+-// Zero-current voltage measured at boot (auto-calibrated in setup()).
++// Zero-current offset measured at boot (motor must be OFF at boot).
+ float currentZeroVolts = 0.0;
+ 
+-// Accumulated energy in Watt-hours
+-float accumulated_energy_wh = 0.0;
+-
+-// Timestamp (ms since boot) of the last energy accumulation
+-unsigned long lastEnergyUpdateMs = 0;
+-
+-// Wi-Fi status tracking
+-bool wifi_connected = false;
+-unsigned long last_wifi_check = 0;
+-
+-// NTP / system-clock status (HTTPS certificate validation needs valid time)
+-bool ntp_started = false;
+-bool time_synced = false;
++// ACS712 is ratiometric: 0 A sits at Vcc/2 — about 2.5 V on a 5 V module.
++// Anything outside this window means the sensor is unpowered, unconnected or
++// not an ACS712; a current derived from it would be fiction, so no data is
++// transmitted at all while this is false (fail closed, never send a guess).
++const float ZERO_MIN_V = 1.0;
++const float ZERO_MAX_V = 4.0;
++bool currentZeroPlausible = false;
++
++// ADC full scale with 11 dB attenuation is ~3.3 V. A channel pinned near 0 mV
++// or near full scale is almost always a disconnected sensor or an over-range
++// divider, so it is flagged on Serial (value still transmitted unchanged).
++const int ADC_FULL_SCALE_MV = 3300;
+ 
+-// Sensor reading globals
++//=============================================================================
++// STATE
++//=============================================================================
+ float readVoltage = 0.0;
+ float readCurrent = 0.0;
+ float readPower = 0.0;
+ 
+-// Timing variables
++// Local-only energy estimate for the serial log. The backend is the source of
++// truth for energy (it uses real server-side elapsed time and never counts
++// across downtime); this value is NOT transmitted.
++double localEnergyWh = 0.0;
++unsigned long lastEnergyMs = 0;
++
++// Monotonic sequence, unique per boot. Boot counter lives in NVS so a reboot
++// cannot collide with sequences already stored on the server (409 handling).
++Preferences prefs;
++uint32_t bootEpoch = 0;
++uint32_t sequenceCounter = 0;
++uint32_t currentSequence = 0;
++
++// Scheduling
+ unsigned long lastSensorRead = 0;
+-unsigned long lastThingSpeakUpload = 0;
++unsigned long nextSendAt = 0;
++unsigned long lastWifiAttempt = 0;
++unsigned long lastTimePoll = 0;
++unsigned long wifiDownSince = 0;
++bool ntpStarted = false;
++bool wifiWasConnected = false;
++uint16_t wifiRetryCount = 0;
++unsigned long lastWithheldLog = 0;
+ 
+-// Function declarations
+-void connectWiFi();
++// Send backoff on repeated failures
++uint8_t consecutiveFailures = 0;
++
++//=============================================================================
++// FORWARD DECLARATIONS
++//=============================================================================
++void connectWiFiBounded(unsigned long timeoutMs);
++void maintainWiFi(unsigned long now);
++void startNtp();
+ void readSensors();
+ void calibrateCurrentZero();
+-void uploadToThingSpeak();
+-void checkWiFiConnection(unsigned long);
+-void startNtp();
+-void checkTimeSync();
++void printReading(unsigned long now);
++bool sendMeasurement(unsigned long now);
++bool getIsoTimestamp(char *buf, size_t len);
++void scheduleNextSend(unsigned long now, bool ok);
+ 
+ //=============================================================================
+ // SETUP
+ //=============================================================================
+-
+ void setup() {
+-  // Initialize serial communication
+   Serial.begin(115200);
++  delay(200);
+   Serial.println();
+-  Serial.println("=== ESP32 Motor Monitor Starting ===");
+-  Serial.println("Chip: ESP32-D0WD-V3");
+-  Serial.println("Board: ESP32 development board");
+-  Serial.println("USB-to-serial: CH340");
+-  Serial.print("Wi-Fi: ");
++  Serial.println("=== ESP32 Motor Monitor (LOCAL Wi-Fi) ===");
++  Serial.print("Device ID : ");
++  Serial.println(DEVICE_ID);
++  Serial.print("SSID      : ");
+   Serial.println(WIFI_SSID);
++  Serial.print("Server    : http://");
++  Serial.print(SERVER_HOST);
++  Serial.print(":");
++  Serial.print(SERVER_PORT);
++  Serial.println(SERVER_PATH);
++  Serial.print("Mode      : ");
++  Serial.print(DATA_SOURCE);
++  Serial.print(" / ");
++  Serial.println(CALIBRATION_STATUS);
+ 
+-  // Initialize sensor pins as inputs
+   pinMode(VOLTAGE_PIN, INPUT);
+   pinMode(CURRENT_PIN, INPUT);
+-
+-  // ESP32 ADC: use 11 dB attenuation for the full ~0-3.3 V range
+   analogSetPinAttenuation(VOLTAGE_PIN, ADC_11db);
+   analogSetPinAttenuation(CURRENT_PIN, ADC_11db);
+   analogReadResolution(12);
+ 
+-  // Calibrate the ACS712 zero-current offset (motor must be OFF at boot)
+-  calibrateCurrentZero();
++  // Boot counter -> unique sequence range per boot (survives power loss).
++  // sequence = bootEpoch * 1,000,000 + counter, so a reboot can never reuse
++  // numbers the server has already stored.
++  bool nvsOk = prefs.begin("motor-monitor", false);
++  if (nvsOk) {
++    bootEpoch = prefs.getUInt("boot", 0) + 1;
++    if (bootEpoch == 0 || bootEpoch > 4000) {
++      Serial.println("Boot epoch reset to 1 (NVS empty or range exhausted).");
++      bootEpoch = 1;
++    }
++    if (!prefs.putUInt("boot", bootEpoch)) {
++      Serial.println("ERROR: could not persist boot epoch; this boot may collide.");
++    }
++    prefs.end();
++  } else {
++    // Without NVS we cannot guarantee a fresh range. Pick a random one and
++    // start part-way through it to reduce collisions, and say so loudly.
++    bootEpoch = (esp_random() % 2000) + 1;
++    sequenceCounter = esp_random() % 5000;
++    Serial.println("ERROR: NVS unavailable - boot epoch is random and not persisted.");
++  }
++  Serial.print("Boot epoch: ");
++  Serial.print(bootEpoch);
++  Serial.print("  sequence base: ");
++  Serial.println(bootEpoch * 1000000UL + sequenceCounter);
+ 
+-  // Connect to Wi-Fi using credentials from secrets.h
+-  connectWiFi();
++  // ACS712 zero offset. Motor must be off; this only reads the ADC.
++  calibrateCurrentZero();
++  if (USE_TEST_DATA) {
++    currentZeroPlausible = true;  // no sensor involved in test mode
++  }
++  lastEnergyMs = millis();
+ 
+-  Serial.println("Setup complete.");
++  WiFi.mode(WIFI_STA);
++  WiFi.setAutoReconnect(true);
++  WiFi.setSleep(false);
++  connectWiFiBounded(15000);
++
++  lastSensorRead = 0;
++  nextSendAt = millis() + 2000;  // first upload shortly after boot
++  lastTimePoll = millis();
+ }
+ 
+ //=============================================================================
+ // LOOP
+ //=============================================================================
+-
+ void loop() {
+-  unsigned long currentMillis = millis();
++  unsigned long now = millis();
+ 
+-  // Non-blocking Wi-Fi reconnection check
+-  checkWiFiConnection(currentMillis);
++  maintainWiFi(now);
+ 
+-  // Non-blocking NTP sync check (never blocks the loop; uploads wait for valid time)
+-  checkTimeSync();
++  // Time is only used to enrich the payload with a wall-clock timestamp.
++  // Uploads NEVER wait for NTP (an offline LAN would starve the dashboard).
++  if (now - lastTimePoll >= 1000) {
++    lastTimePoll = now;
++    startNtp();
++  }
+ 
+-  // Read sensors at regular intervals
+-  if (currentMillis - lastSensorRead >= SENSOR_READ_INTERVAL) {
+-    lastSensorRead = currentMillis;
++  if (now - lastSensorRead >= SENSOR_READ_INTERVAL_MS) {
++    lastSensorRead = now;
+     readSensors();
+   }
+ 
+-  // Upload to ThingSpeak at regular intervals (only when Wi-Fi connected
+-  // AND system time is NTP-synchronized, so TLS certificate dates validate)
+-  if (wifi_connected && time_synced && currentMillis - lastThingSpeakUpload >= THINGSPEAK_UPLOAD_INTERVAL) {
+-    lastThingSpeakUpload = currentMillis;
+-    uploadToThingSpeak();
++  if (WiFi.status() == WL_CONNECTED && (long)(now - nextSendAt) >= 0) {
++    if (!currentZeroPlausible) {
++      // Fail closed: with an implausible zero offset every amp value would be
++      // fabricated, so nothing is transmitted. The dashboard correctly shows
++      // the device as offline instead of displaying a wrong current.
++      if (now - lastWithheldLog >= 5000) {
++        lastWithheldLog = now;
++        Serial.print("MEASUREMENT WITHHELD: ACS712 zero offset ");
++        Serial.print(currentZeroVolts, 3);
++        Serial.println(" V is implausible. Fix the current sensor and reboot (motor OFF).");
++      }
++      nextSendAt = now + SEND_INTERVAL_MS;
++    } else {
++      bool ok = sendMeasurement(now);
++      scheduleNextSend(now, ok);
++    }
+   }
++
++  delay(10);
+ }
+ 
+ //=============================================================================
+-// WIFI MANAGEMENT
++// WIFI (non-blocking after boot)
+ //=============================================================================
+-
+-void connectWiFi() {
++void connectWiFiBounded(unsigned long timeoutMs) {
+   Serial.print("Connecting to Wi-Fi: ");
+   Serial.println(WIFI_SSID);
+-
+   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+ 
+-  // Wait for connection with timeout
+-  int attempts = 0;
+-  while (WiFi.status() != WL_CONNECTED && attempts < 30) {
+-    delay(500);
++  unsigned long start = millis();
++  while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
++    delay(250);
+     Serial.print(".");
+-    attempts++;
+   }
++  Serial.println();
+ 
+   if (WiFi.status() == WL_CONNECTED) {
+-    wifi_connected = true;
+-    Serial.println();
++    wifiDownSince = 0;
++    wifiWasConnected = true;
++    wifiRetryCount = 0;
+     Serial.println("=== Wi-Fi Connected ===");
+-    Serial.print("SSID: ");
+-    Serial.println(WiFi.SSID());
+-    Serial.print("IP Address: ");
++    Serial.print("IP  : ");
+     Serial.println(WiFi.localIP());
+     Serial.print("RSSI: ");
+     Serial.print(WiFi.RSSI());
+     Serial.println(" dBm");
+     startNtp();
+   } else {
+-    wifi_connected = false;
+-    Serial.println();
+-    Serial.println("Wi-Fi connection failed!");
++    wifiDownSince = millis();
++    Serial.println("Wi-Fi not connected yet — will keep retrying in the background.");
+   }
+ }
+ 
+-void checkWiFiConnection(unsigned long currentMillis) {
+-  // Check if Wi-Fi is connected
+-  if (WiFi.status() != WL_CONNECTED) {
+-    if (wifi_connected) {
+-      Serial.println("Wi-Fi connection lost. Reconnecting...");
+-      wifi_connected = false;
++void maintainWiFi(unsigned long now) {
++  bool connected = (WiFi.status() == WL_CONNECTED);
++
++  if (connected && !wifiWasConnected) {
++    wifiWasConnected = true;
++    wifiDownSince = 0;
++    wifiRetryCount = 0;
++    if (consecutiveFailures) {
++      Serial.println("Wi-Fi restored — retrying upload on next slot.");
+     }
+-    // Try to reconnect
+-    connectWiFi();
+-  } else if (!wifi_connected) {
+-    // Just got connected
+-    wifi_connected = true;
+-    Serial.println("Wi-Fi connection established");
++    Serial.print("Wi-Fi connected, IP: ");
++    Serial.println(WiFi.localIP());
+     startNtp();
++    return;
++  }
++  if (!connected && wifiWasConnected) {
++    wifiWasConnected = false;
++    wifiDownSince = now;
++    Serial.println("Wi-Fi connection lost — reconnecting in background.");
++    return;
++  }
++  if (connected) {
++    return;
++  }
++
++  // Retry every WIFI_RECONNECT_INTERVAL_MS, but only *nudge* the radio: a full
++  // disconnect()/begin() every 5 s would abort an association that is still in
++  // progress (WPA handshakes can take several seconds). A hard reset happens
++  // only every 4th attempt, e.g. after the AP rebooted and stale state remains.
++  if (now - lastWifiAttempt >= WIFI_RECONNECT_INTERVAL_MS) {
++    lastWifiAttempt = now;
++    wifiRetryCount++;
++    Serial.print("Wi-Fi reconnect attempt #");
++    Serial.print(wifiRetryCount);
++    Serial.print(" (down ");
++    Serial.print((now - (wifiDownSince ? wifiDownSince : now)) / 1000UL);
++    Serial.println(" s)");
++    if (wifiRetryCount % 4 == 0) {
++      Serial.println("  full radio reset");
++      WiFi.disconnect();
++      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
++    } else {
++      WiFi.reconnect();
++    }
+   }
+ }
+ 
+ //=============================================================================
+-// NTP TIME SYNCHRONIZATION (non-blocking)
++// TIME (optional, best effort — no NTP server on an offline LAN)
+ //=============================================================================
+-
+ void startNtp() {
+-  if (ntp_started) {
++  if (ntpStarted || WiFi.status() != WL_CONNECTED) {
+     return;
+   }
+-  // GMT offset 0, no DST adjustment; SNTP keeps the clock updated in background.
+   configTime(0, 0, "pool.ntp.org", "time.google.com");
+-  ntp_started = true;
+-  Serial.println("NTP sync started (pool.ntp.org, time.google.com); waiting for valid system time...");
++  ntpStarted = true;
++  Serial.println("NTP sync requested (best effort; timestamps are optional).");
+ }
+ 
+-void checkTimeSync() {
+-  if (time_synced || !wifi_connected || !ntp_started) {
+-    return;
+-  }
+-  // Non-blocking poll: time() returns immediately, the loop never waits here.
+-  // Require a sane epoch (>= 2024-01-01 UTC) before trusting certificate dates.
++bool getIsoTimestamp(char *buf, size_t len) {
+   time_t now = time(nullptr);
+-  if (now > 1704067200) {
+-    struct tm timeinfo;
+-    if (getLocalTime(&timeinfo, 0)) {
+-      char buf[32];
+-      strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &timeinfo);
+-      Serial.print("System time synchronized via NTP: ");
+-      Serial.println(buf);
+-    } else {
+-      Serial.println("System time synchronized via NTP.");
+-    }
+-    time_synced = true;
++  if (now < 1704067200) {  // before 2024-01-01 => clock not set
++    return false;
++  }
++  struct tm t;
++  if (!gmtime_r(&now, &t)) {
++    return false;
+   }
++  strftime(buf, len, "%Y-%m-%dT%H:%M:%SZ", &t);
++  return true;
+ }
+ 
+ //=============================================================================
+-// SENSOR READING FUNCTIONS
++// SENSORS
+ //=============================================================================
+-
+ void calibrateCurrentZero() {
+-  // Average many ADC samples while the motor is OFF to find the true
+-  // 0 A output of the ACS712 (it sits at Vcc/2 but that varies a bit).
+   const int samples = 50;
+   uint32_t sumMv = 0;
+   for (int i = 0; i < samples; i++) {
+@@ -286,146 +389,253 @@
+     delay(5);
+   }
+   currentZeroVolts = (sumMv / (float)samples) / 1000.0;
+-  Serial.print("ACS712 zero-current offset calibrated: ");
++
++  currentZeroPlausible =
++      (currentZeroVolts >= ZERO_MIN_V && currentZeroVolts <= ZERO_MAX_V);
++
++  Serial.print("ACS712 zero-current offset: ");
+   Serial.print(currentZeroVolts, 4);
+-  Serial.println(" V");
++  Serial.print(" V (motor must be OFF at boot) -> ");
++  if (currentZeroPlausible) {
++    Serial.println("plausible (~Vcc/2)");
++  } else {
++    Serial.println("IMPLAUSIBLE");
++    Serial.print("ERROR: expected ");
++    Serial.print(ZERO_MIN_V, 1);
++    Serial.print("-");
++    Serial.print(ZERO_MAX_V, 1);
++    Serial.println(" V (Vcc/2). Check the ACS712 supply, ground and signal wiring.");
++    Serial.println("ERROR: no measurements will be sent while this is implausible;");
++    Serial.println("ERROR: refusing to transmit a current derived from a bad offset.");
++  }
++}
++
++// Median filter: take SENSOR_SAMPLES ADC samples and return the middle value.
++// A median rejects up to 4 wild samples out of 9 (motor switching spikes,
++// dropouts), and it can never return a value the ADC did not produce.
++static int readMedianMillivolts(int pin) {
++  const int n = (SENSOR_SAMPLES % 2 == 0) ? SENSOR_SAMPLES + 1 : SENSOR_SAMPLES;
++  int buf[(SENSOR_SAMPLES % 2 == 0) ? SENSOR_SAMPLES + 1 : SENSOR_SAMPLES];
++  for (int i = 0; i < n; i++) {
++    buf[i] = analogReadMilliVolts(pin);
++    delayMicroseconds(400);
++  }
++  for (int i = 1; i < n; i++) {  // insertion sort, n is tiny
++    int key = buf[i];
++    int j = i - 1;
++    while (j >= 0 && buf[j] > key) {
++      buf[j + 1] = buf[j];
++      j--;
++    }
++    buf[j + 1] = key;
++  }
++  return buf[n / 2];
++}
++
++// Rail / open-circuit detection. Reports state changes only (no log spam).
++static void checkAdcHealth(const char *name, int mv, float impliedMax,
++                           bool &prevSaturated) {
++  bool saturated = (mv <= 5) || (mv >= ADC_FULL_SCALE_MV - 20);
++  if (saturated == prevSaturated) {
++    return;
++  }
++  prevSaturated = saturated;
++  if (saturated) {
++    Serial.print("WARNING: ");
++    Serial.print(name);
++    Serial.print(" ADC at ");
++    Serial.print(mv);
++    Serial.print(" mV (railed) - sensor disconnected or over-range");
++    if (impliedMax > 0) {
++      Serial.print("; with the current ratio the ADC tops out near ");
++      Serial.print(impliedMax, 1);
++      Serial.print(" V measured");
++    }
++    Serial.println(". Value is still transmitted unchanged.");
++  } else {
++    Serial.print(name);
++    Serial.println(" ADC back within range.");
++  }
+ }
+ 
+ void readSensors() {
+-  // Read test data or actual sensor values
+-  float voltage, current, power;
++  static bool voltageRailed = false;
++  static bool currentRailed = false;
++  float voltage, current;
+ 
+   if (USE_TEST_DATA) {
+-    // Use test values
+     voltage = TEST_VOLTAGE;
+     current = TEST_CURRENT;
+-    power = voltage * current;
+-    Serial.println("Using TEST DATA values");
+   } else {
+-    // Read actual ADC values using ESP32 calibrated millivolt API
+-    // analogReadMilliVolts() returns mV (calibrated at 11 dB attenuation, ~0-3.3 V)
+-    int voltageRaw = analogReadMilliVolts(VOLTAGE_PIN);
+-    int currentRaw = analogReadMilliVolts(CURRENT_PIN);
+-
+-    // Voltage: ADC voltage scaled by the divider ratio (see top of file)
+-    float adcVoltage = voltageRaw / 1000.0;  // convert mV to V
+-    voltage = adcVoltage * VOLTAGE_DIVIDER_RATIO;
+-
+-    // Current: subtract the calibrated zero offset, then convert with the
+-    // ACS712 sensitivity (mV per amp) to get amps.
+-    float currentAdcVoltage = currentRaw / 1000.0;
+-    current = (currentAdcVoltage - currentZeroVolts) / (ACS712_MV_PER_AMP / 1000.0);
++    int voltageRaw = readMedianMillivolts(VOLTAGE_PIN);
++    int currentRaw = readMedianMillivolts(CURRENT_PIN);
+ 
+-    // Never allow negative readings from sensor noise
+-    if (voltage < 0) voltage = 0;
+-    if (current < 0) current = 0;
++    checkAdcHealth("voltage", voltageRaw,
++                   (ADC_FULL_SCALE_MV / 1000.0f) * VOLTAGE_DIVIDER_RATIO,
++                   voltageRailed);
++    // The ACS712 idles at ~Vcc/2, so only the full-scale rail is meaningful.
++    checkAdcHealth("current", currentRaw, 0, currentRailed);
+ 
+-    power = voltage * current;
++    voltage = (voltageRaw / 1000.0) * VOLTAGE_DIVIDER_RATIO;
++    current = ((currentRaw / 1000.0) - currentZeroVolts) / (ACS712_MV_PER_AMP / 1000.0);
+ 
+-    // DEBUG: raw ADC millivolts + zero offset, to verify the sensor output moves
+-    Serial.print("DEBUG raw  Vpin=");
+-    Serial.print(voltageRaw);
+-    Serial.print(" mV  Ipin=");
+-    Serial.print(currentRaw);
+-    Serial.print(" mV  Izero=");
+-    Serial.print(currentZeroVolts * 1000.0, 1);
+-    Serial.println(" mV");
++    if (voltage < 0) voltage = 0;
++    if (current < 0) current = 0;
+   }
+ 
+-  // Publish the readings used by the ThingSpeak upload
+   readVoltage = voltage;
+   readCurrent = current;
+-  readPower = power;
++  readPower = voltage * current;
+ 
+-  // Calculate energy increment using actual elapsed time (Wh)
+-  // Energy (Wh) = Power (W) × Time (hours)
+-  unsigned long nowMs = millis();
+-  if (lastEnergyUpdateMs != 0) {
+-    float dtHours = (nowMs - lastEnergyUpdateMs) / 3600000.0;
+-    accumulated_energy_wh += power * dtHours;
+-  }
+-  lastEnergyUpdateMs = nowMs;
+-
+-  // Log sensor data to serial monitor
+-  Serial.print("=== Sensor Readings ===");
+-  Serial.print("\nVoltage: ");
+-  Serial.print(readVoltage, 2);
+-  Serial.print(" V ");
+-  Serial.print("Current: ");
+-  Serial.print(readCurrent, 3);
+-  Serial.print(" A ");
+-  Serial.print("Power: ");
+-  Serial.print(readPower, 2);
+-  Serial.print(" W ");
+-  Serial.print("Energy: ");
+-  Serial.print(accumulated_energy_wh, 3);
+-  Serial.print(" Wh");
+-  Serial.println();
++  unsigned long now = millis();
++  if (lastEnergyMs != 0) {
++    double dtHours = (double)(now - lastEnergyMs) / 3600000.0;
++    localEnergyWh += (double)readPower * dtHours;
++  }
++  lastEnergyMs = now;
++
++  printReading(now);
++}
++
++void printReading(unsigned long now) {
++  Serial.print("[");
++  Serial.print(now / 1000UL);
++  Serial.print("s] V=");
++  Serial.print(readVoltage, 3);
++  Serial.print(" V  I=");
++  Serial.print(readCurrent, 4);
++  Serial.print(" A  P=");
++  Serial.print(readPower, 3);
++  Serial.print(" W  E(local)=");
++  Serial.print(localEnergyWh, 4);
++  Serial.println(" Wh");
+ }
+ 
+ //=============================================================================
+-// THINGSPEAK UPLOAD FUNCTIONS
++// UPLOAD
+ //=============================================================================
+-
+-void uploadToThingSpeak() {
+-  if (!wifi_connected) {
+-    Serial.println("Wi-Fi not connected. Skipping ThingSpeak upload.");
+-    return;
+-  }
+-  if (!time_synced) {
+-    Serial.println("System time not yet synchronized via NTP. Skipping ThingSpeak upload.");
+-    return;
++bool sendMeasurement(unsigned long now) {
++  char url[96];
++  snprintf(url, sizeof(url), "http://%s:%u%s", SERVER_HOST,
++           (unsigned int)SERVER_PORT, SERVER_PATH);
++
++  char ts[32];
++  bool hasTs = getIsoTimestamp(ts, sizeof(ts));
++
++  // Unique per boot: bootEpoch * 1,000,000 + counter (fits uint32 until
++  // bootEpoch ~4294, i.e. years of reboots).
++  if (sequenceCounter >= 999999UL || bootEpoch >= 4000UL) {
++    sequenceCounter = 0;
++    bootEpoch = (bootEpoch >= 4000UL) ? 1 : bootEpoch + 1;
++    prefs.begin("motor-monitor", false);
++    prefs.putUInt("boot", bootEpoch);
++    prefs.end();
++  }
++  currentSequence = bootEpoch * 1000000UL + sequenceCounter;
++
++  char payload[448];
++  int n = snprintf(
++      payload, sizeof(payload),
++      "{\"device_id\":\"%s\",\"sequence\":%lu,\"uptime_ms\":%lu,"
++      "\"voltage\":%.3f,\"current\":%.5f,"
++      "\"source\":\"%s\",\"calibration_status\":\"%s\",\"valid\":true%s%s%s}",
++      DEVICE_ID, (unsigned long)currentSequence, (unsigned long)now,
++      readVoltage, readCurrent, DATA_SOURCE, CALIBRATION_STATUS,
++      hasTs ? ",\"timestamp\":\"" : "", hasTs ? ts : "", hasTs ? "\"" : "");
++
++  if (n <= 0 || n >= (int)sizeof(payload)) {
++    Serial.println("ERROR: payload formatting failed — not sending.");
++    return false;
+   }
+ 
+-  Serial.print("Uploading to ThingSpeak Channel ");
+-  Serial.println(THINGSPEAK_CHANNEL_ID);
+-
+-  // Use HTTPClient for HTTPS POST with certificate validation.
+-  // Certificate verification stays enabled; insecure mode is never enabled.
+-  WiFiClientSecure client;
+-  client.setCACert(DIGICERT_GLOBAL_ROOT_G2_PEM);
++  WiFiClient client;
+   HTTPClient http;
++  http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
++  http.setTimeout(HTTP_TIMEOUT_MS);
+ 
+-  // ThingSpeak API endpoint
+-  String server = "https://api.thingspeak.com/update";
+-
+-  // Build query parameters
+-  // Field 1: Voltage (V), Field 2: Current (A), Field 3: Power (W), Field 4: Energy (Wh)
+-  // Send raw values (NOT multiplied by 100) so ThingSpeak stores true units.
+-  String params = "api_key=" + String(THINGSPEAK_WRITE_API_KEY);
+-  params += "&field1=" + String(readVoltage, 2);
+-  params += "&field2=" + String(readCurrent, 3);
+-  params += "&field3=" + String(readPower, 2);
+-  params += "&field4=" + String(accumulated_energy_wh, 3);
+-
+-  // Configure HTTPS request with the DigiCert Global Root G2 trust anchor
+-  if (!http.begin(client, server)) {
+-    Serial.println("HTTPClient http.begin(client, server) failed. Skipping ThingSpeak upload.");
+-    return;
+-  }
+-  http.setConnectTimeout(15000);
+-  http.addHeader("Content-Type", "application/x-www-form-urlencoded");
+-
+-  // Send POST request
+-  int httpResponseCode = http.POST(params);
+-
+-  if (httpResponseCode > 0) {
+-    String response = http.getString();
+-    Serial.print("ThingSpeak response code: ");
+-    Serial.println(httpResponseCode);
+-    Serial.print("Response: ");
+-    Serial.println(response);
+-    if (response == "0") {
+-      Serial.println("WARNING: ThingSpeak rejected the update (rate limit >15s or bad key).");
+-    }
+-  } else {
+-    Serial.print("Error on HTTP request: ");
+-    Serial.print(httpResponseCode);
++  if (!http.begin(client, url)) {
++    Serial.print("ERROR: cannot open HTTP client for ");
++    Serial.println(url);
++    return false;
++  }
++  http.addHeader("Content-Type", "application/json");
++  http.addHeader("Connection", "close");
++
++  unsigned long t0 = millis();
++  int code = http.POST((uint8_t *)payload, (size_t)n);
++  unsigned long elapsed = millis() - t0;
++
++  if (code == 201 || code == 200) {
++    Serial.print("TX #");
++    Serial.print(currentSequence);
++    Serial.print(" -> HTTP ");
++    Serial.print(code);
+     Serial.print(" (");
+-    Serial.print(http.errorToString(httpResponseCode));
+-    Serial.println(")");
++    Serial.print(elapsed);
++    Serial.println(" ms) OK");
++    sequenceCounter++;
++    consecutiveFailures = 0;
++    http.end();
++    return true;
++  }
++
++  if (code == 409) {
++    // The exact sequence is already stored (e.g. response lost after a
++    // successful write). Not an error: advance and continue.
++    Serial.print("TX #");
++    Serial.print(currentSequence);
++    Serial.println(" -> HTTP 409 duplicate, already stored. Advancing sequence.");
++    sequenceCounter++;
++    consecutiveFailures = 0;
++    http.end();
++    return true;
++  }
++
++  if (code > 0) {
++    String body = http.getString();
++    if (body.length() > 200) body = body.substring(0, 200);
++    Serial.print("TX #");
++    Serial.print(currentSequence);
++    Serial.print(" -> HTTP ");
++    Serial.print(code);
++    Serial.print(" REJECTED: ");
++    Serial.println(body);
++    http.end();
++    // 4xx means this payload is invalid (out of range / bad key). Resending the
++    // identical body can never succeed, so log it, drop just this sample and
++    // advance — otherwise the sequence would be stuck forever.
++    if (code >= 400 && code < 500) {
++      Serial.print("Dropped sample #");
++      Serial.print(currentSequence);
++      Serial.println(" (rejected by server validation).");
++      sequenceCounter++;
++      consecutiveFailures = 0;
++      return true;
++    }
++    if (consecutiveFailures < 20) consecutiveFailures++;
++    return false;
+   }
+ 
++  Serial.print("TX #");
++  Serial.print(currentSequence);
++  Serial.print(" -> network error ");
++  Serial.print(code);
++  Serial.print(" (");
++  Serial.print(http.errorToString(code));
++  Serial.println(")");
++  consecutiveFailures++;
+   http.end();
+-  Serial.println("Upload complete.");
+-}
+\ No newline at end of file
++  return false;
++}
++
++void scheduleNextSend(unsigned long now, bool ok) {
++  unsigned long interval = SEND_INTERVAL_MS;
++  if (!ok) {
++    // Back off on repeated network/server failures, capped at 30 s.
++    uint8_t shift = consecutiveFailures > 4 ? 4 : consecutiveFailures;
++    unsigned long backoff = interval << shift;
++    if (backoff > 30000UL || backoff < interval) backoff = 30000UL;
++    interval = backoff;
++  }
++  nextSendAt = now + interval;
++}

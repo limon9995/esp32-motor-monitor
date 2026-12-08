@@ -1,0 +1,26 @@
+# Render blueprint — deploys the FastAPI backend + dashboard as one web service.
+#
+# The ESP32 talks to this service directly (HTTPS), so it keeps working with the
+# laptop switched off. Render's free tier has an ephemeral disk, therefore the
+# history lives in PostgreSQL (DATABASE_URL, set in the dashboard — never commit
+# it here). See deploy/RENDER.md for the click-through.
+services:
+  - type: web
+    name: esp32-motor-monitor
+    runtime: python
+    plan: free
+    region: singapore
+    rootDir: backend
+    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips "*"
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.7"
+      # No LAN discovery in the cloud: the ESP32 uses the HTTPS hostname.
+      - key: ENABLE_DISCOVERY
+        value: "0"
+      # PostgreSQL DSN from Neon/Supabase, entered in the Render dashboard.
+      - key: DATABASE_URL
+        sync: false

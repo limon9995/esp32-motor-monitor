@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ESP32 Motor Monitor — Local</title>
+  <link rel="icon" href="data:,">
+  <script src="js/vendor/chart.umd.min.js"></script>
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header>
+      <div class="header-content">
+        <div class="title-area">
+          <h1>ESP32 Motor Monitor</h1>
+          <p>Local Wi-Fi · No Cloud · <span id="deviceIdLabel">device: —</span></p>
+        </div>
+        <div class="header-status">
+          <div class="pill" id="serverPill">
+            <span class="dot" id="serverDot"></span>
+            <span id="serverText">Server: connecting…</span>
+          </div>
+          <div class="pill" id="devicePill">
+            <span class="dot" id="deviceDot"></span>
+            <span id="deviceText">Device: unknown</span>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Data provenance banner -->
+    <div class="banner" id="sourceBanner" hidden></div>
+
+    <!-- Cards -->
+    <section class="cards-grid">
+      <div class="card">
+        <h3>Voltage</h3>
+        <div class="value-row"><h2 id="voltageValue">--</h2><span class="unit">V</span></div>
+        <div class="meta" id="voltageTime">—</div>
+      </div>
+      <div class="card">
+        <h3>Current</h3>
+        <div class="value-row"><h2 id="currentValue">--</h2><span class="unit">A</span></div>
+        <div class="meta" id="currentTime">—</div>
+      </div>
+      <div class="card">
+        <h3>Power</h3>
+        <div class="value-row"><h2 id="powerValue">--</h2><span class="unit">W</span></div>
+        <div class="meta" id="powerTime">—</div>
+      </div>
+      <div class="card">
+        <h3>Energy</h3>
+        <div class="value-row"><h2 id="energyValue">--</h2><span class="unit">Wh</span></div>
+        <div class="meta" id="energyTime">—</div>
+      </div>
+    </section>
+
+    <!-- Connection strip -->
+    <div class="connectivity" id="connectivity">
+      <span class="dot" id="connDot"></span>
+      <span id="connText">Waiting for data…</span>
+    </div>
+
+    <!-- Error / API banner -->
+    <div class="api-error" id="apiError" hidden></div>
+
+    <!-- Charts -->
+    <section class="charts-section">
+      <h2>History</h2>
+      <div class="charts-grid">
+        <div class="chart-wrapper"><canvas id="voltageChart"></canvas></div>
+        <div class="chart-wrapper"><canvas id="currentChart"></canvas></div>
+        <div class="chart-wrapper"><canvas id="powerChart"></canvas></div>
+        <div class="chart-wrapper"><canvas id="energyChart"></canvas></div>
+      </div>
+    </section>
+
+    <!-- System info -->
+    <section class="info-panel">
+      <h2>System Information</h2>
+      <div class="info-row"><span>Data source</span><span id="infoSource">—</span></div>
+      <div class="info-row"><span>Last measurement</span><span id="infoLastMeasurement">—</span></div>
+      <div class="info-row"><span>Data age</span><span id="infoAge">—</span></div>
+      <div class="info-row"><span>Server health</span><span id="infoHealth">—</span></div>
+      <div class="info-row"><span>WebSocket</span><span id="infoWs">—</span></div>
+    </section>
+
+    <!-- Error logs -->
+    <section class="error-logs">
+      <h3>Event Log</h3>
+      <div id="errorLogEntries"></div>
+    </section>
+  </div>
+
+  <script src="js/app.js?v=5"></script>
+</body>
+</html>
